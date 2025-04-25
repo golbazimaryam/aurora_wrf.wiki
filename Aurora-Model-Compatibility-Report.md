@@ -1,7 +1,8 @@
+# Aurora model fine tuning notes:
 
 ## 1. Introduction
 
-This document summarizes our experiences adapting the Aurora weather prediction model to work with our regional WRF data. It covers the model's expectations, our testing approach, encountered issues, and potential solutions.
+This document summarizes our experiences adapting the Aurora weather prediction model to work with NCAR RDA 4km regional WRF data. It covers what Aurora model requires for fine tuning, our approach, challenges, and potential solutions.
 
 ## 2. Aurora Model Input Requirements
 
@@ -10,22 +11,22 @@ The Aurora model expects specific types and structures of input data:
 ### Standard Input Variables
 
 **Static Variables** (single time point):
-- `z`: Geopotential height/orography - shape: `(height, width)`
-- `lsm`: Land-sea mask (1=land, 0=water) - shape: `(height, width)`
-- `slt`: Soil type - shape: `(height, width)`
+- `z`: surface level geopotential (m2/s2); NOTE: this is not the geopotential height; Φ is the "gravitational potential" per unit mass.
+- `lsm`: LANDMASK (1=land, 0=water) - shape: `(lat, lon)`
+- `slt`: Soil type category - shape: `(lat, lon)`
 
-**Surface Variables** (time series):
+**Surface Variables** (3d vars):
 - `2t`: 2-meter temperature - shape: `(batch, time, height, width)`
 - `10u`: 10-meter u-wind component - shape: `(batch, time, height, width)`
 - `10v`: 10-meter v-wind component - shape: `(batch, time, height, width)`
 - `msl`: Mean sea level pressure - shape: `(batch, time, height, width)`
 
-**Atmospheric Variables** (3D atmospheric structure):
-- `z`: Geopotential height - shape: `(batch, time, pressure_levels, height, width)`
-- `u`: U-wind component - shape: `(batch, time, pressure_levels, height, width)`
-- `v`: V-wind component - shape: `(batch, time, pressure_levels, height, width)`
-- `t`: Air temperature - shape: `(batch, time, pressure_levels, height, width)`
-- `q`: Specific humidity - shape: `(batch, time, pressure_levels, height, width)`
+**Atmospheric Variables** (3D atmospheric structure; 5D tensors):
+- `z`: Geopotential - shape: `(batch, time, pressure_levels, height, width)` m^2 / s^2
+- `u`: U-wind component - shape: `(batch, time, pressure_levels, height, width)` m/s
+- `v`: V-wind component - shape: `(batch, time, pressure_levels, height, width)` m/s
+- `t`: Air temperature - shape: `(batch, time, pressure_levels, height, width)`  K
+- `q`: Specific humidity - shape: `(batch, time, pressure_levels, height, width)` kg/kg
 
 **Metadata** (required for proper model operation):
 - `lat`: Latitude values - shape: `(height,)` or `(height, width)` - must be strictly decreasing
@@ -34,6 +35,12 @@ The Aurora model expects specific types and structures of input data:
 - `atmos_levels`: Tuple of pressure levels in hPa
 
 ### Critical Constraints
+From Aurora page: 
+1- "If you require optimal performance, then the data that you use needs to be exactly right. This means that you should provide exactly the right variables at exactly the right pressure levels from exactly the right source."
+
+2- This also means that the performance of the model will be sensitive to how the data is regridded. For optimal performance, you should ensure that the data is regridded exactly like the data seen during pretraining and fine-tuning.
+
+Sensitive variables:
 
 1. **Pressure Levels**: Aurora expects **exactly 13 standard pressure levels**:
    ```python
@@ -46,14 +53,33 @@ The Aurora model expects specific types and structures of input data:
 
 4. **Architecture Limitations**:
    - Normalization statistics are hardcoded for exactly 13 pressure levels
-   - Grid width % patch_size must == 0 (mandatory)
-   - Grid height % patch_size can be == 1 (model handles cropping), otherwise needs preprocessing
-   - Model requires longitude values in specific range and format
 
 ### Normalization Parameters
 
 The Aurora model uses predefined normalization parameters for each variable. For example, from `normalisation.py`:
 
+Question: How do we change these for WRF if changing is necessary at all? NOTE from Aurora for running hres0.1: 
+
+"It is also possible to use the [static variables from IFS HRES analysis](https://rda.ucar.edu/datasets/ds113.1/) regridded to 0.1° resolution. However, these static variables will not be exactly equal to the ones we used, which might impact performance. If you download the static variables yourself, you must adjust the normalisation statistics. You can do that in the following way:
+
+`from aurora import AuroraHighRes`
+`model = AuroraHighRes(`
+    `# Use manually downloaded and regridded static variables.`
+    `surf_stats={"z": (-3.270407e03, 6.540335e04)},`
+`)`
+`model.load_checkpoint("microsoft/aurora", "aurora-0.1-finetuned.ckpt")`
+The specific values above should work reasonably.
+
+See [the API](https://microsoft.github.io/aurora/api.html#aurora.Aurora.__init__) for a description of surf_vars. Generally, the first value in the tuple should be min(static_z) and the second value max(static_z) - min(static_z)."
+
+Aurora paper note: (https://arxiv.org/pdf/2405.13063)
+
+"We collectively call the scales and centres the normalisation statistics. The centres are estimated by the
+empirical means computed over the whole ERA5 training data, and the scales are estimated by the empirical
+standard deviations computed over the whole ERA5 training data. These normalisation statistics are then
+used for all datasets"
+
+Normalisation.py file:
 ```python
 # Excerpt from Aurora's normalization parameters
 locations: dict[str, float] = {
@@ -65,8 +91,6 @@ locations: dict[str, float] = {
     "10v": 1.891580e-01,
     "msl": 1.009578e05,
     "z_50": 1.993730e05,
-    "z_100": 1.576421e05,
-    "z_150": 1.331414e05,
     # ... (parameters for each standard level)
 }
 
@@ -79,8 +103,6 @@ scales: dict[str, float] = {
     "10v": 4.765339e00,
     "msl": 1.332246e03,
     "z_50": 5.875553e03,
-    "z_100": 5.510640e03,
-    "z_150": 5.823912e03,
     # ... (scales for each standard level)
 }
 ```
@@ -168,59 +190,49 @@ Our WRF data has different structure and resolution than Aurora's training data:
 ### Detailed Variable Mapping
 
 1. **STATIC VARIABLES**:
-   - ✓ `z` ← `Z` (2D file (shape: (1, 1419, 1429)) and 3D file (shape: (1, 51, 1419, 1429)))
-   - ✗ `lsm` (missing, needs derivation)
-   - ✗ `slt` (missing, needs derivation)
+   -  `z` ← `PBH` (2D file (shape: (1, 51, 1419, 1429)) Base state geopotential
+   -  `lsm`  LANDMASK (2D file) 
+   -  `slt` wrf static file : ISLTYP
 
 2. **SURFACE VARIABLES**:
-   - ✓ `t2m` ← `T2` (2D file (shape: (1, 1419, 1429)))
-   - ✓ `u10` ← `U10` (2D file (shape: (1, 1419, 1429)))
-   - ✓ `v10` ← `V10` (2D file (shape: (1, 1419, 1429)))
-   - ✓ `msl` ← `PSFC` (2D file (shape: (1, 1419, 1429)))
+   -  `t2m` ← `T2` (2D file (shape: (1, 1419, 1429)))
+   -  `u10` ← `U10` (2D file (shape: (1, 1419, 1429)))
+   -  `v10` ← `V10` (2D file (shape: (1, 1419, 1429)))
+   -  `msl` ← `wrf.slp` 
+            requires more variables to calculate mslp from WRF outputs. MSLP is not a standard wrf output.
 
 3. **ATMOSPHERIC VARIABLES**:
-   - ✓ `t` ← `TK` (3D file (shape: (1, 50, 1419, 1429)))
-   - ✓ `u` ← `U` (3D file (shape: (1, 50, 1419, 1430))) - Note staggered grid
-   - ✓ `v` ← `V` (3D file (shape: (1, 50, 1420, 1429))) - Note staggered grid
-   - ✓ `q` ← `QVAPOR` (3D file (shape: (1, 50, 1419, 1429)))
+   -  `t` ← `TK` (3D file (shape: (1, 50, 1419, 1429)))
+   -  `u` ← `U` (3D file (shape: (1, 50, 1419, 1430))) - Note staggered grid
+   -  `v` ← `V` (3D file (shape: (1, 50, 1420, 1429))) - Note staggered grid
+   -  `q` ← `QVAPOR` (3D file (shape: (1, 50, 1419, 1429)))
 
 **Additional Processing Required**:
-- De-staggering for U and V variables (different dimensions)
-- Derivation of missing static variables (lsm, slt)
+- (Not sure if this is required for wind) De-staggering for U and V variables (different dimensions)
+    Need to make sure if we need the U and V or the earth rotated vectors.
+   ```python
+   Uearth = U*cosalpha - V*sinalpha
+   Vearth = V*cosalpha + U*sinalpha
+   Urot, Vrot = map.rotate_vector(Uearth,Vearth,lons,lats)
+   map.barbs(x, y, Urot, Vrot, color='blue')
+   ```
+- (!They exist!) Derivation of missing static variables (lsm, slt)
 - Cropping grid to multiples of patch_size
 
 ## 5. Data Preparation Steps Implemented
 
-We successfully created Aurora-compatible batch objects by leveraging utilities from our `data_loader` directory in a sequential workflow implemented in `test.ipynb`:
+We successfully created Aurora-compatible batch objects by using wrf-python
 
 1. **WRF Data Loading**:
-   - Used `load_and_combine_wrf_files` from `load_wrf.py` to load WRF output files
-   - Loaded two 2D files and two 3D files from the same timestamp (2015-12-01)
-   ```python
-   DATA_DIR = "/home/user/Documents/aurora/data_wrf"
-   meta, surf, static, atom = load_and_combine_wrf_files(
-       os.path.join(DATA_DIR, "2d", "wrf2d_d01_2015-12-01_00:00:00.nc"),
-       os.path.join(DATA_DIR, "2d", "wrf2d_d01_2015-12-01_03:00:00.nc"),
-       os.path.join(DATA_DIR, "3d", "wrf3d_d01_2015-12-01_00:00:00.nc"),
-       os.path.join(DATA_DIR, "3d", "wrf3d_d01_2015-12-01_03:00:00.nc")
-   )
-   ```
+   - Used `wrf_python` package to get the WRF output files and to interpolate them to pressure levels.
+   - Loaded 2D, 3D, and static WRF data for 4 days (for testing purposes), which would be 32 time inputs.
 
 2. **Coordinate Processing**:
-   - Used `process_lat_lon` from `coord_util.py` to ensure coordinates met Aurora's requirements
+   - (Not sure what this means) Used `process_lat_lon` from `coord_util.py` to ensure coordinates met Aurora's requirements
    - Verified latitude was strictly decreasing (1419,) and longitude strictly increasing (1429,)
-   ```python
-   # Diagnostics confirmed:
-   # lat1d.shape: (1419,), decreasing? True
-   # lon1d.shape: (1429,), increasing? True
-   ```
 
 3. **Pressure Level Processing**:
-   - Used `process_pressure_levels` from `pressure_util.py` to extract and process pressure levels
-   - Processed 50 pressure levels from WRF data (values in Pa: min=5141, max=105286)
-   ```python
-   meta["pressure_levels"] = process_pressure_levels(meta["pressure_levels"], target=50)
-   # Confirmed: length=50, min=5141, max=105286
+   - Used `interplevel` from wrf_python to interpolate all variables to 13x pressure levels. 
    ```
 
 4. **Atmospheric Variable Standardization**:
