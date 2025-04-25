@@ -13,7 +13,7 @@ The Aurora model expects specific types and structures of input data:
 **Static Variables** (single time point):
 - `z`: surface level geopotential (m2/s2); NOTE: this is not the geopotential height; Φ is the "gravitational potential" per unit mass.
 - `lsm`: LANDMASK (1=land, 0=water) - shape: `(lat, lon)`
-- `slt`: Soil type category - shape: `(lat, lon)`
+- `slt`: ISLTYP: Soil type category - shape: `(lat, lon)`
 
 **Surface Variables** (3d vars):
 - `2t`: 2-meter temperature - shape: `(batch, time, height, width)`
